@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Eclipse Gambit net lab</title>
+<style>
+  :root { color-scheme: dark; --bg:#0d0f1a; --fg:#e6e8f2; --mut:#8a90a8; --a:#f4c76b; --b:#7aa7ff; }
+  body { margin:0; padding:16px; background:var(--bg); color:var(--fg); font:14px/1.4 system-ui,sans-serif; }
+  h1 { font-size:18px; margin:0 0 8px; }
+  .row { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
+  @media (max-width:700px){ .row{grid-template-columns:1fr;} }
+  .box { border:1px solid #2a2f48; border-radius:8px; padding:8px; }
+  .box h2 { font-size:14px; margin:0 0 6px; }
+  pre { margin:0; height:260px; overflow:auto; font:12px/1.35 ui-monospace,monospace; white-space:pre-wrap; }
+  button { background:#1b2038; color:var(--fg); border:1px solid #3a4166; border-radius:6px; padding:6px 10px; margin:2px; cursor:pointer; }
+  .host h2 { color:var(--a); } .guest h2 { color:var(--b); }
+  #qr { background:#fff; display:inline-block; padding:4px; border-radius:4px; }
+  .mut { color:var(--mut); }
+  code { word-break:break-all; }
+</style>
+</head>
+<body>
+<h1>Eclipse Gambit net lab</h1>
+<p class="mut">Mode: <b id="mode"></b>. Add <code>?relay=ws://127.0.0.1:8787</code> to use a local <code>wrangler dev</code> relay (start it with <code>npm run dev</code> in relay/). Without it, a loopback with 40 ms latency is used.</p>
+<p>Invite: <code id="inv"></code></p>
+<div id="qr"></div>
+<p>
+  <button id="act">Host action</button>
+  <button id="gact">Guest action</button>
+  <button id="desync">Corrupt guest state</button>
+  <button id="combat">Run 2 s combat</button>
+</p>
+<div class="row">
+  <div class="box host"><h2>Host</h2><pre id="hl"></pre></div>
+  <div class="box guest"><h2>Guest</h2><pre id="gl"></pre></div>
+</div>
+<script type="module">
+import { createLoopbackPair, createRelayTransport } from '../src/net/transport.js';
+import { createNetSession, generateRoomCode, inviteUrl } from '../src/net/session.js';
+import { qrSvg } from '../src/net/qr.js';
+
+const q = new URLSearchParams(location.search);
+const relay = q.get('relay');
+const code = generateRoomCode();
+const url = inviteUrl(code, location.origin + location.pathname);
+document.getElementById('mode').textContent = relay ? 'relay ' + relay : 'loopback';
+document.getElementById('inv').textContent = url;
+document.getElementById('qr').innerHTML = qrSvg(url, { scale: 4 });
+
+const log = (id) => { const el = document.getElementById(id); return (t) => { el.textContent += t + '\n'; el.scrollTop = el.scrollHeight; }; };
+const hl = log('hl'); const gl = log('gl');
+
+let ta; let tb;
+if (relay) { ta = createRelayTransport({ url: relay, code, seat: 'host' }); tb = createRelayTransport({ url: relay, code, seat: 'guest' }); }
+else [ta, tb] = createLoopbackPair({ latency: 40, jitter: 10 });
+for (const [t, l] of [[ta, hl], [tb, gl]]) {
+  t.onStatus((s) => l('status: ' + s));
+  const orig = t.send.bind(t); t.send = (m) => { l('> ' + String(typeof m === 'string' ? m : JSON.stringify(m)).slice(0, 110)); orig(m); };
+  t.onMessage((m) => l('< ' + m.slice(0, 110)));
+}
+
+// A fake rules state: just a counter and a running value.
+let H = { n: 0, acc: 1, log: [] }; let G = { n: 0, acc: 1, log: [] };
+const step = (s, a) => { s.n++; s.acc = (Math.imul(s.acc, 31) + a.value) >>> 0; };
+const host = createNetSession({ transport: ta, role: 'host', name: 'Host', getState: () => H, setState: (s) => { H = s; } });
+const guest = createNetSession({ transport: tb, role: 'guest', name: 'Guest', getState: () => G, setState: (s) => { G = s; } });
+host.on('action', (m) => step(H, m.action));
+guest.on('action', (m) => step(G, m.action));
+guest.on('start', (m) => gl('START seed=' + m.seed));
+guest.on('desync', (m) => gl('DESYNC ' + m.why));
+guest.on('resync', (m) => gl('RESYNC seq=' + m.seq + ' acc=' + G.acc));
+host.on('desync', (m) => hl('DESYNC ' + m.why));
+host.on('ready', () => host.startGame({ seed: 4242, hostSide: 'dawn' }));
+let v = 0;
+document.getElementById('act').onclick = () => { const a = { kind: 'move', pieceId: 'p', col: 0, row: 0, value: ++v }; step(H, a); host.sendAction(a); };
+document.getElementById('gact').onclick = () => { const a = { kind: 'move', pieceId: 'p', col: 0, row: 0, value: ++v }; step(G, a); guest.sendAction(a); };
+document.getElementById('desync').onclick = () => { G.acc ^= 255; gl('guest state corrupted; next action finds it'); };
+document.getElementById('combat').onclick = () => {
+  host.sendCombatStart({ col: 1, row: 1 }, 7);
+  const c = { time: 0, over: false, winner: null, luminance: 0.5, arena: { w: 36, h: 22 }, attackerSide: 'dawn',
+    fighters: { dawn: f('dawn', 8), dusk: f('dusk', 28) }, projectiles: [], hazards: [], pillars: [] };
+  function f(side, x) { return { side, type: 'knight', x, y: 11, r: 1, facing: 0, hp: 10, hpMax: 10, speed: 6, cooldown: 0, cooldownMax: 1, attacking: 0, hurt: 0, moving: true, status: {} }; }
+  const t0 = performance.now();
+  const timer = setInterval(() => {
+    c.time = (performance.now() - t0) / 1000; c.fighters.dawn.x = 8 + Math.sin(c.time * 3) * 4;
+    host.sendSnapshot(c); guest.sendInput({ moveX: 1, moveY: 0, aimX: 0, aimY: 0, fire: false });
+    const s = guest.snapshots.sample(performance.now());
+    if (s) gl('render x=' + s.fighters.dawn.x.toFixed(2));
+    if (c.time > 2) { clearInterval(timer); c.over = true; host.sendSnapshot(c, true); }
+  }, 16);
+};
+await Promise.all([host.connect(), guest.connect()]);
+</script>
+</body>
+</html>

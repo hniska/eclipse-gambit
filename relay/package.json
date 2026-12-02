@@ -1,0 +1,14 @@
+{
+  "name": "eclipse-gambit-relay",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev --var DEV:1 --var ALLOWED_ORIGINS:*",
+    "deploy": "wrangler deploy",
+    "test": "node --test tests/relay.spec.js"
+  },
+  "devDependencies": {
+    "wrangler": "4.169.1"
+  }
+}
